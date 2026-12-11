@@ -17,6 +17,7 @@
 
 #include <exception>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 namespace score::mw::com::impl
@@ -156,82 +157,75 @@ ServiceInstanceDeployment* Configuration::AddServiceInstanceDeployments(
     std::terminate();
 }
 
+template <typename DeploymentMapType>
+Result<void> Configuration::UpdateCurrentElementList(
+    const DeploymentMapType& additional_elements,
+    std::shared_ptr<std::list<std::shared_ptr<DeploymentMapType>>>& current_list_member,
+    const configuration_errc duplicate_error_code) noexcept
+{
+    const auto current_list = std::atomic_load_explicit(&current_list_member, std::memory_order_acquire);
+    if (current_list == nullptr)
+    {
+        return Unexpected(MakeError(configuration_errc::configuration_merged_invalid_configuration_state));
+    }
+
+    auto new_map = std::make_shared<DeploymentMapType>();
+    bool new_element_inserted = false;
+
+    for (const auto& element : additional_elements)
+    {
+        bool element_found = false;
+        if constexpr (std::is_same_v<DeploymentMapType, ServiceTypeDeployments>)
+        {
+            element_found = CheckServiceTypeExists(element.first, current_list);
+        }
+        else
+        {
+            static_assert(std::is_same_v<DeploymentMapType, ServiceInstanceDeployments>,
+                          "UpdateCurrentElementList only supports ServiceTypeDeployments and "
+                          "ServiceInstanceDeployments");
+            element_found = CheckServiceInstanceExists(element.first, current_list);
+        }
+
+        if (element_found)
+        {
+            return Unexpected(MakeError(duplicate_error_code));
+        }
+        std::ignore = new_map->emplace(element.first, element.second);
+        new_element_inserted = true;
+    }
+
+    if (new_element_inserted)
+    {
+        auto updated_list = std::make_shared<std::list<std::shared_ptr<DeploymentMapType>>>(*current_list_member);
+        updated_list->push_front(new_map);
+
+        std::atomic_store_explicit(&current_list_member, updated_list, std::memory_order_release);
+    }
+
+    return {};
+}
+
 Result<void> Configuration::MergeServiceEntries(const Configuration& additional_configuration) noexcept
 {
     std::lock_guard<std::mutex> lock(merge_mutex_);
 
-    // Construct a new map of service type deployments and add all service_type_deployments of
-    // additional_configuration to it. Add this map as a front entry in the list of those entries, so that it will
-    // be returned as the latest version.
-    auto new_type_map = std::make_shared<ServiceTypeDeployments>();
-    bool new_type_element_inserted = false;
-
-    const auto current_type_list = std::atomic_load_explicit(&service_types_, std::memory_order_acquire);
-    if (current_type_list != nullptr)
+    const auto type_update_result =
+        UpdateCurrentElementList(additional_configuration.GetServiceTypes(),
+                                 service_types_,
+                                 configuration_errc::configuration_merge_duplicate_service_type);
+    if (!type_update_result.has_value())
     {
-        for (const auto& service_type : additional_configuration.GetServiceTypes())
-        {
-            const bool type_found = CheckServiceTypeExists(service_type.first, current_type_list);
-
-            if (!type_found)
-            {
-                std::ignore = new_type_map->emplace(service_type.first, service_type.second);
-                new_type_element_inserted = true;
-            }
-            else
-            {
-                return Unexpected(MakeError(configuration_errc::configuration_merge_duplicate_service_type));
-            }
-        }
-    }
-    else
-    {
-        return Unexpected(MakeError(configuration_errc::configuration_merged_invalid_configuration_state));
+        return type_update_result;
     }
 
-    if (new_type_element_inserted)
+    const auto instance_update_result =
+        UpdateCurrentElementList(additional_configuration.GetServiceInstances(),
+                                 service_instances_,
+                                 configuration_errc::configuration_merge_duplicate_service_instance);
+    if (!instance_update_result.has_value())
     {
-        auto updated_list = std::make_shared<std::list<std::shared_ptr<ServiceTypeDeployments>>>(*service_types_);
-        updated_list->push_front(new_type_map);
-
-        std::atomic_store_explicit(&service_types_, updated_list, std::memory_order_release);
-    }
-
-    // Update service instances
-
-    auto new_instance_map = std::make_shared<ServiceInstanceDeployments>();
-    bool new_instance_element_inserted = false;
-
-    const auto current_instance_list = std::atomic_load_explicit(&service_instances_, std::memory_order_acquire);
-    if (current_instance_list != nullptr)
-    {
-        for (const auto& service_instance : additional_configuration.GetServiceInstances())
-        {
-            const bool instance_found = CheckServiceInstanceExists(service_instance.first, current_instance_list);
-
-            if (!instance_found)
-            {
-                std::ignore = new_instance_map->emplace(service_instance.first, service_instance.second);
-                new_instance_element_inserted = true;
-            }
-            else
-            {
-                return Unexpected(MakeError(configuration_errc::configuration_merge_duplicate_service_instance));
-            }
-        }
-    }
-    else
-    {
-        return Unexpected(MakeError(configuration_errc::configuration_merged_invalid_configuration_state));
-    }
-
-    if (new_instance_element_inserted)
-    {
-        auto updated_list =
-            std::make_shared<std::list<std::shared_ptr<ServiceInstanceDeployments>>>(*service_instances_);
-        updated_list->push_front(new_instance_map);
-
-        std::atomic_store_explicit(&service_instances_, updated_list, std::memory_order_release);
+        return instance_update_result;
     }
 
     return {};
@@ -462,17 +456,19 @@ std::set<std::string_view> Configuration::GetInstancesOfServiceType(std::string_
     return result;
 }
 
-std::optional<std::reference_wrapper<const ServiceTypeDeployment>> Configuration::GetServiceTypeDeployment(
-    const ServiceIdentifierType& service_identifier_type) const noexcept
+template <typename DeploymentMapType>
+std::optional<std::reference_wrapper<const typename DeploymentMapType::mapped_type>> Configuration::FindDeployment(
+    const std::shared_ptr<std::list<std::shared_ptr<DeploymentMapType>>>& current_list_member,
+    const typename DeploymentMapType::key_type& key) noexcept
 {
-    const auto current_list = std::atomic_load_explicit(&service_types_, std::memory_order_acquire);
+    const auto current_list = std::atomic_load_explicit(&current_list_member, std::memory_order_acquire);
     if ((current_list == nullptr) || current_list->empty())
     {
         return std::nullopt;
     }
-    for (const auto& element : *current_list.get())
+    for (const auto& element : *current_list)
     {
-        const auto it = element->find(service_identifier_type);
+        const auto it = element->find(key);
         if (it != element->end())
         {
             return std::cref(it->second);
@@ -481,23 +477,16 @@ std::optional<std::reference_wrapper<const ServiceTypeDeployment>> Configuration
     return std::nullopt;
 }
 
+std::optional<std::reference_wrapper<const ServiceTypeDeployment>> Configuration::GetServiceTypeDeployment(
+    const ServiceIdentifierType& service_identifier_type) const noexcept
+{
+    return FindDeployment(service_types_, service_identifier_type);
+}
+
 std::optional<std::reference_wrapper<const ServiceInstanceDeployment>> Configuration::GetServiceInstanceDeployment(
     const InstanceSpecifier& specifier) const noexcept
 {
-    const auto current_list = std::atomic_load_explicit(&service_instances_, std::memory_order_acquire);
-    if ((current_list == nullptr) || current_list->empty())
-    {
-        return std::nullopt;
-    }
-    for (const auto& element : *current_list.get())
-    {
-        const auto it = element->find(specifier);
-        if (it != element->end())
-        {
-            return std::cref(it->second);
-        }
-    }
-    return std::nullopt;
+    return FindDeployment(service_instances_, specifier);
 }
 
 size_t Configuration::GetNumberOfServiceTypes() const noexcept
@@ -543,30 +532,32 @@ bool Configuration::CheckServiceInstanceExists(
     });
 }
 
-std::shared_ptr<std::list<std::shared_ptr<Configuration::ServiceTypeDeployments>>>
-Configuration::GetListOfServiceTypeMaps() const
+template <typename DeploymentMapType>
+std::shared_ptr<std::list<std::shared_ptr<DeploymentMapType>>> Configuration::GetListOfMaps(
+    const std::shared_ptr<std::list<std::shared_ptr<DeploymentMapType>>>& current_list_member,
+    const std::string_view error_message)
 {
-    const auto current_list = std::atomic_load_explicit(&service_types_, std::memory_order_acquire);
+    const auto current_list = std::atomic_load_explicit(&current_list_member, std::memory_order_acquire);
     if (current_list != nullptr && !current_list->empty())
     {
         return current_list;
     }
-    ::score::mw::log::LogFatal("lola")
-        << "Could not access Configuration's list of service type deployments. Terminating";
+    ::score::mw::log::LogFatal("lola") << error_message;
     std::terminate();
+}
+
+std::shared_ptr<std::list<std::shared_ptr<Configuration::ServiceTypeDeployments>>>
+Configuration::GetListOfServiceTypeMaps() const
+{
+    return GetListOfMaps(service_types_,
+                         "Could not access Configuration's list of service type deployments. Terminating");
 }
 
 std::shared_ptr<std::list<std::shared_ptr<Configuration::ServiceInstanceDeployments>>>
 Configuration::GetListOfServiceInstanceMaps() const
 {
-    const auto current_list = std::atomic_load_explicit(&service_instances_, std::memory_order_acquire);
-    if (current_list != nullptr && !current_list->empty())
-    {
-        return current_list;
-    }
-    ::score::mw::log::LogFatal("lola")
-        << "Could not access Configuration's list of service instance deployments. Terminating";
-    std::terminate();
+    return GetListOfMaps(service_instances_,
+                         "Could not access Configuration's list of service instance deployments. Terminating");
 }
 
 Configuration::ServiceTypeDeployments Configuration::GetServiceTypes() const noexcept

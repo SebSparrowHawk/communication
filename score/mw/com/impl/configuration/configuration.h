@@ -13,6 +13,7 @@
 #ifndef SCORE_MW_COM_IMPL_CONFIGURATION_CONFIGURATION_H
 #define SCORE_MW_COM_IMPL_CONFIGURATION_CONFIGURATION_H
 
+#include "score/mw/com/impl/configuration/configuration_error.h"
 #include "score/mw/com/impl/configuration/global_configuration.h"
 #include "score/mw/com/impl/configuration/service_identifier_type.h"
 #include "score/mw/com/impl/configuration/service_instance_deployment.h"
@@ -214,6 +215,28 @@ class Configuration final
         }
     }
 
+    /// \brief Helper for GetServiceTypeDeployment()/GetServiceInstanceDeployment(): finds the entry for `key`
+    ///        across all persisted maps referenced by `current_list_member`.
+    /// \tparam DeploymentMapType ServiceTypeDeployments or ServiceInstanceDeployments.
+    /// \param current_list_member service_types_ or service_instances_, atomically loaded by this function.
+    /// \param key the ServiceIdentifierType or InstanceSpecifier to search for.
+    /// \return a reference to the found deployment, or std::nullopt if no entry for key exists.
+    template <typename DeploymentMapType>
+    static std::optional<std::reference_wrapper<const typename DeploymentMapType::mapped_type>> FindDeployment(
+        const std::shared_ptr<std::list<std::shared_ptr<DeploymentMapType>>>& current_list_member,
+        const typename DeploymentMapType::key_type& key) noexcept;
+
+    /// \brief Helper for GetListOfServiceTypeMaps()/GetListOfServiceInstanceMaps(): returns
+    ///        `current_list_member`'s latest value. If it is null or empty, logs `error_message` and terminates the
+    ///        program.
+    /// \tparam DeploymentMapType ServiceTypeDeployments or ServiceInstanceDeployments.
+    /// \param current_list_member service_types_ or service_instances_, atomically loaded by this function.
+    /// \param error_message logged via LogFatal() before terminating, if current_list_member is null or empty.
+    template <typename DeploymentMapType>
+    static std::shared_ptr<std::list<std::shared_ptr<DeploymentMapType>>> GetListOfMaps(
+        const std::shared_ptr<std::list<std::shared_ptr<DeploymentMapType>>>& current_list_member,
+        const std::string_view error_message);
+
     /// \brief Get list of maps of service types. If list is not defined or empty, this function will terminate the
     /// program.
     std::shared_ptr<std::list<std::shared_ptr<ServiceTypeDeployments>>> GetListOfServiceTypeMaps() const;
@@ -252,6 +275,22 @@ class Configuration final
     static bool AggregateAllowedUsers(std::set<uid_t>& aggregated_allowed_users,
                                       const std::unordered_map<QualityType, std::vector<uid_t>>& allowed_user_ids,
                                       const QualityType asil_level) noexcept;
+
+    /// \brief Helper for MergeServiceEntries(): merges `additional_elements` into the list referenced by
+    ///        `current_list_member` (service_types_ or service_instances_), publishing a new generation of that list
+    ///        if at least one element was added. Rejects the merge if any element already exists. Only valid for
+    ///        DeploymentMapType being ServiceTypeDeployments or ServiceInstanceDeployments, which is checked via
+    ///        CheckServiceTypeExists()/CheckServiceInstanceExists() respectively.
+    /// \tparam DeploymentMapType ServiceTypeDeployments or ServiceInstanceDeployments.
+    /// \param additional_elements service types/instances of another Configuration, to be merged into this one.
+    /// \param current_list_member service_types_ or service_instances_, atomically loaded and, on success,
+    ///        atomically updated by this function.
+    /// \param duplicate_error_code error returned if an element of additional_elements already exists.
+    template <typename DeploymentMapType>
+    static Result<void> UpdateCurrentElementList(
+        const DeploymentMapType& additional_elements,
+        std::shared_ptr<std::list<std::shared_ptr<DeploymentMapType>>>& current_list_member,
+        const configuration_errc duplicate_error_code) noexcept;
 
     /**
      * @brief List of all generations of the map containing the configured service type deployments.
